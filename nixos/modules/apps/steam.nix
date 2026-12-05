@@ -38,6 +38,11 @@
         i386 = true;
         modifyLdt = true;
       };
+      # The client now starts inside the SteamRT3 container itself
+      # (srt-client-container), whose steam-runtime-launcher-service must own
+      # com.steampowered.PressureVessel.LaunchAlongsideSteam.Instance<pid> on
+      # the session bus, or the client exits (code 69) before it shows a window.
+      capabilities.dbus.policies."com.steampowered.PressureVessel.*" = "own";
 
       # Every storage entry is location = "home" (host-visible at ~, NOT a hidden
       # stash). Two reasons this is mandatory:
@@ -83,6 +88,16 @@
         (
           { lib, sloth, ... }:
           {
+            # That launcher service tells its caller (steam-runtime-launch-client,
+            # which owns no bus name) that a process has exited with a signal
+            # addressed to it, which the bus filter drops: the client then waits
+            # for ever and Steam never opens (steam-for-linux#13863; fixed in
+            # steam-runtime-tools 0.20261110, which the client doesn't ship yet).
+            # Steam alone runs a filter build that lets such a signal through
+            # (overlays/xdg-dbus-proxy-signal-callers.patch). Drop this once the
+            # client's launcher broadcasts ProcessExited.
+            dbus.args = [ "--signal-callers" ];
+
             bubblewrap.bind.dev = [
               "/dev/uinput"
             ];
@@ -105,10 +120,10 @@
           # Game VM sizing (shared by prismlauncher, lunar-client): 12 vCPUs, pinned
           # in pairs on six whole cores of the second CCD (two left free beside
           # them; at 16, which fills the CCD, the fork finds no layout wins);
-          # 32 GiB, committed whole at start; a 24 GiB window, of which one game
+          # 24 GiB, committed whole at start; a 24 GiB window, of which one game
           # may hold 90% of each zone.
           modules.apps.steam.sandbox.vm.vcpus = lib.mkDefault 12;
-          modules.apps.steam.sandbox.vm.memory = lib.mkDefault 32768;
+          modules.apps.steam.sandbox.vm.memory = lib.mkDefault 24576;
           modules.apps.steam.sandbox.vm.gpuMemoryMiB = lib.mkDefault 24576;
           modules.apps.steam.sandbox.vm.gpuMemoryProcessPercent = lib.mkDefault 90;
           # Slice, shared core-scheduling cookie, smt pinning, THP, ntsync.

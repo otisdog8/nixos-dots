@@ -1,0 +1,1524 @@
+From 38dabd9175fa107c954c86caad9d66f7b5ff5684 Mon Sep 17 00:00:00 2001
+From: Jacob Root <me@rooty.dev>
+Date: Sun, 22 Nov 2026 22:02:46 +0000
+Subject: [PATCH] Pass descriptors and unicast signals between two apps of the
+ same guest
+
+A call or reply one guest app sends another only passes through the host
+bus: its descriptors need not cross the VM boundary. The guest adapter keeps
+them, sends the message up with a UNIX_FDS count of 0, and re-attaches them
+when the host bus delivers the message to another of its connections. The
+host still routes and filters the message and never holds a descriptor; a
+destination outside the guest gets NotSupported as before, and so does a
+call the host doesn't bring back within 3 seconds.
+
+A signal addressed to another guest connection's unique name is delivered in
+the guest: the host's policy filter (xdg-dbus-proxy) drops it when the
+recipient owns no name the sender may talk to. It is held until what the
+sender sent that connection through the host before it has arrived.
+
+Steam's client (SteamRT3) starts its helpers and games by handing stdio to
+its launcher service over the session bus and waiting for the service's
+ProcessExited signal: the first failed with "Unix file descriptor transfer
+is not supported across this VM boundary", the second never arrived.
+
+Both adapters (plain and capture). Parked descriptors are matched by sender
+and message content rather than serial, which the capture adapter's host
+half renumbers.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ README.md                          |  41 +++
+ src/vm_dbus_proxy/capture_proxy.py |  55 +++-
+ src/vm_dbus_proxy/local_fds.py     | 480 +++++++++++++++++++++++++++++
+ src/vm_dbus_proxy/protocol.py      |  80 ++++-
+ src/vm_dbus_proxy/proxy.py         |  74 ++++-
+ tests/test_integration.py          | 209 ++++++++++++-
+ tests/test_local_fds.py            | 281 +++++++++++++++++
+ 7 files changed, 1188 insertions(+), 32 deletions(-)
+ create mode 100644 src/vm_dbus_proxy/local_fds.py
+ create mode 100644 tests/test_local_fds.py
+
+diff --git a/README.md b/README.md
+index 24986e1..e02fbae 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,47 @@ upstream transport must never negotiate Unix FD support. The optional
+ ScreenCast bridge described below handles approved capture streams through
+ virtio-nvgpu; other descriptor-bearing portals remain unsupported.
+ 
++### Descriptors between two apps of the same guest
++
++One case needs no transfer across the boundary: a call or reply one guest app
++sends another (Steam's `steam-runtime-launch-client` handing its stdio to the
++launcher service, both in the guest). Both adapters handle it
++(`local_fds.py`):
++
++- The guest adapter learns each connection's unique name from its `Hello`
++  reply. For a descriptor-bearing call or reply it checks that the destination
++  is one of its own connections, asking the host bus `GetNameOwner` for a
++  well-known name.
++- If it is, the adapter keeps the descriptors and sends the message to the host
++  with its `UNIX_FDS` count set to 0. The host bus and its policy filter see an
++  ordinary message without descriptors, and decide as usual whether to deliver
++  it.
++- When the message comes back down for the other app, the adapter recognises it
++  (the sender the bus stamped, and the message's type, destination, path,
++  interface, member, signature and body; not its serial, which the capture
++  adapter renumbers), restores the count and delivers the descriptors with it.
++
++A signal addressed to the unique name of another connection of the same adapter
++(the launcher service's `ProcessExited`, sent to its caller) is delivered in
++the guest and never reaches the host: the host's policy filter only lets an
++app send non-reply messages to names its policy lets it talk to, which a
++caller that owns no name is not, so the signal would be dropped there and the
++caller would wait forever. The adapter stamps the sender as the bus would, and
++holds the signal until the recipient has been given everything the same sender
++sent it through the host before (at most 2 seconds), so a reply is never
++overtaken by the signal that follows it. Broadcast signals still go through
++the host and its policy.
++
++Descriptors never leave the guest, and the host side needs no change. A
++destination outside the guest gets the error above, as before. Limits:
++descriptor-bearing signals are still dropped; a message that does not come
++back down within 3 seconds has its descriptors closed and, for a call, its
++sender gets the error above (so does a sender that disconnects: closed at
++once; 1024 parked at most per adapter); if a well-known name
++changes owner between the lookup and the delivery, the new owner receives the
++message with a count of 0 and no descriptors. A recipient that did not
++negotiate descriptors gets nothing, and its caller the error.
++
+ ## Run
+ 
+ ```sh
+diff --git a/src/vm_dbus_proxy/capture_proxy.py b/src/vm_dbus_proxy/capture_proxy.py
+index dbff61f..29dd16f 100644
+--- a/src/vm_dbus_proxy/capture_proxy.py
++++ b/src/vm_dbus_proxy/capture_proxy.py
+@@ -18,7 +18,8 @@ import threading
+ import time
+ from . import protocol
+ from .capture_wire import body as decode_body, message, replace_body, replace_fields, replace_reply_serial
+-from .proxy import auth_line, raise_fd_limit
++from .local_fds import LocalConnection, LocalFds
++from .proxy import auth_line, raise_fd_limit, send_with_fds
+ 
+ LOG=logging.getLogger('vm-dbus-capture')
+ PORTAL='org.freedesktop.portal.Desktop'
+@@ -392,8 +393,34 @@ class Host(Adapter):
+         super().close()
+ 
+ class Guest(Adapter):
+-    def __init__(self,tunnel,broker_path,client):
++    def __init__(self,tunnel,broker_path,client,local=None):
+         super().__init__(tunnel,broker_path); self.client=client; self.client_write=threading.Lock(); self.serial=0x80000000
++        # Descriptors between two apps of this guest (local_fds.py).
++        self.link=LocalConnection(local,lambda data: self.tunnel.send(b'D',data),self.send_down) if local is not None else None
++        self.negotiated=False
++    def send_down(self,data,fds=()):
++        """A whole message to the app, from the adapter itself (local_fds.py)."""
++        with self.client_write:
++            if not fds: self.client.sendall(data)
++            elif self.negotiated: send_with_fds(self.client,data,fds)
++    def from_host(self,f):
++        """A message from the host bus, for the app."""
++        fds=None
++        if self.link is not None:
++            deliver,fds=self.link.inbound(f)
++            if not deliver: return
++        if not fds: self.deliver(f.data)
++        else:
++            try:
++                if self.negotiated:
++                    with self.client_write: send_with_fds(self.client,protocol.with_unix_fds(f,len(fds)),fds)
++                elif f.message_type==1 and not f.flags&1:
++                    self.tunnel.send(b'D',protocol.make_error(f,0xBFFFFFFF))
++            finally: protocol.close_fds(fds)
++        if self.link is not None: self.link.delivered(f)
++    def close(self):
++        if self.link is not None: self.link.close()
++        super().close()
+     def deliver(self,data,fd=None):
+         with self.client_write:
+             if fd is None: self.client.sendall(data)
+@@ -443,9 +470,18 @@ class Guest(Adapter):
+             elif f.message_type in (2,3): self.tunnel.send(b'D',protocol.make_error(f,f.serial))
+             return
+         self.tunnel.send(b'D',f.data)
++    def from_client(self,f,negotiated):
++        """from_app, owning the frame's descriptors (read with keep_fds)."""
++        parked=False
++        try:
++            if f.fd_count and not negotiated: raise protocol.ProtocolError('FD without negotiation')
++            parked=self.link is not None and self.link.outbound(f)
++        finally:
++            if not parked: protocol.close_fds(f.fds)
++        if not parked: self.from_app(f,negotiated)
+ 
+ 
+-def run_connection(role,client,upstream,broker_path):
++def run_connection(role,client,upstream,broker_path,local=None):
+     tunnel=Tunnel(client if role=='host' else upstream); adapter=None
+     def abort():
+         for s in (client,upstream):
+@@ -464,13 +500,14 @@ def run_connection(role,client,upstream,broker_path):
+                 except Exception as exc: LOG.warning('host D-Bus reader: %s',exc)
+                 finally: abort()
+         else:
+-            negotiated=guest_auth(client,tunnel); adapter=Guest(tunnel,broker_path,client)
++            adapter=Guest(tunnel,broker_path,client,local)
++            negotiated=adapter.negotiated=guest_auth(client,tunnel)
+             def reader():
+                 try:
+                     while True:
+-                        f=protocol.read_frame(client)
++                        f=protocol.read_frame(client,keep_fds=True)
+                         if f is None: break
+-                        adapter.from_app(f,negotiated)
++                        adapter.from_client(f,negotiated)
+                 except Exception as exc: LOG.warning('guest D-Bus reader: %s',exc)
+                 finally: abort()
+         tunnel.sock.settimeout(None)
+@@ -484,7 +521,7 @@ def run_connection(role,client,upstream,broker_path):
+                 else: adapter.close_session(key)
+             elif kind==b'D':
+                 if role=='host': adapter.from_guest(payload)
+-                else: adapter.deliver(frame(payload).data)
++                else: adapter.from_host(frame(payload))
+             elif kind==b'S' and role=='guest': adapter.start(payload)
+             elif kind==b'N' and role=='host': adapter.ready(payload)
+             else: raise protocol.ProtocolError('unexpected tunnel record')
+@@ -503,10 +540,12 @@ def main():
+     listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+     listener.bind(a.listen); os.chmod(a.listen,0o600); listener.listen(32)
+     slots=threading.BoundedSemaphore(64)
++    # Only the guest's adapter has apps to pass descriptors between.
++    local=LocalFds() if a.role=='guest' else None
+     def handle(client):
+         up=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+         try:
+-            up.connect(a.upstream); run_connection(a.role,client,up,a.broker)
++            up.connect(a.upstream); run_connection(a.role,client,up,a.broker,local)
+         except OSError as exc: LOG.warning('upstream: %s',exc)
+         finally: client.close(); up.close(); slots.release()
+     try:
+diff --git a/src/vm_dbus_proxy/local_fds.py b/src/vm_dbus_proxy/local_fds.py
+new file mode 100644
+index 0000000..cd4c148
+--- /dev/null
++++ b/src/vm_dbus_proxy/local_fds.py
+@@ -0,0 +1,480 @@
++"""Descriptors between two apps of the same guest.
++
++The host is the bus, and the transport to it carries no descriptors. But a
++message one guest app sends another (Steam's launcher client handing its
++stdio to the launcher service, both in the guest) only passes through the
++host: its descriptors need not leave this kernel. So for a call or reply
++whose destination is a connection of this same adapter:
++
++  - the adapter keeps the descriptors (parks them) and sends the message to
++    the host with its UNIX_FDS count at 0: to the host bus and its policy
++    filter an ordinary message with no descriptors;
++  - the host bus routes it as any other, stamping the sender;
++  - when it comes back down for the other guest app, the adapter finds the
++    parked descriptors, restores the count and delivers both.
++
++Parked descriptors are found by what the host bus leaves alone: the sender
++it stamps, and the message's type, destination, path, interface, member,
++signature and body (message_key). Not its serial, which the capture
++adapter's host side renumbers. Two such messages that are the same in all
++of that take their descriptors in the order sent.
++
++The host still decides whether the message is delivered at all, and never
++holds a descriptor. A message for anything outside the guest keeps the old
++answer (an error to the caller): which connections are the guest's is known
++from their Hello replies, and a well-known destination is resolved first by
++asking the host bus for its owner.
++
++Not handled: signals with descriptors (several recipients), and a
++destination whose owner changes between that question and the delivery (the
++message then reaches the new owner with a count of 0).
++
++Signals addressed to one connection
++-----------------------------------
++The other half of such an exchange can't go through the host at all. The
++host's policy filter (xdg-dbus-proxy) lets an app send a non-reply message
++only to names its policy lets it talk to, and a unique name gets that from
++the well-known names it owns. A caller that owns none (steam-runtime-launch-
++client) can be answered, but not signalled: the launcher service's
++ProcessExited, a signal addressed to the caller's unique name, is dropped
++there, and the caller waits for it forever. So a signal addressed to the
++unique name of another connection of this adapter is delivered here, with the
++sender's name stamped as the bus would, descriptors and all; the host never
++sees it. (A broadcast signal still goes through the host and its policy.)
++
++It must not overtake what the same sender sent that connection through the
++host before it (a reply carrying the process id, then its exit): each
++connection counts what it sent each local unique name through the host, each
++counts what arrived from each local sender, and a local signal is held until
++the recipient has been given as many as the sender had sent, or for
++SIGNAL_WAIT_SECONDS if the host dropped one of them.
++
++A parked message that doesn't come back down within PARK_SECONDS (the host
++refused it, the destination went away) has its descriptors closed, and a
++call's sender gets the NotSupported error; a sender that disconnects has its
++parked descriptors closed at once. The adapter never holds an app's pipe
++open past that.
++"""
++
++import collections
++import hashlib
++import logging
++import queue
++import struct
++import threading
++import time
++
++from .protocol import close_fds, make_error, with_sender, with_unix_fds
++
++LOG = logging.getLogger("vm-dbus-proxy.local-fds")
++
++BUS = "org.freedesktop.DBus"
++# Parked descriptors nobody claimed (the message was refused by the host, or
++# its destination went away) are closed after this long, and the caller gets
++# the error it would have had. A delivery is one trip through the host bus.
++PARK_SECONDS = 3
++# Across all of the adapter's connections.
++MAX_PARKED_FDS = 1024
++RESOLVE_SECONDS = 5
++# A local signal waits this long for the host-routed messages before it.
++SIGNAL_WAIT_SECONDS = 2
++
++
++class Peer:
++    """A connection of the adapter, as the others reach it."""
++
++    def __init__(self, send_down):
++        # send_down(data, fds=()) writes a whole message to the app.
++        self.send_down = send_down
++        # Per local sender: messages from it given to the app, and its local
++        # signals held until that count reaches theirs.
++        self.received = {}
++        self.waiting = {}
++
++
++class LocalFds:
++    """Shared by an adapter's connections: their names, and parked descriptors.
++
++    A parked entry nobody claims within PARK_SECONDS is closed by a timer
++    thread (`timer`; a test with its own clock calls expire() itself), and its
++    on_expire is called: the sender is told, instead of left waiting on pipes
++    this adapter would otherwise hold open."""
++
++    def __init__(self, clock=time.monotonic, timer=True):
++        self.lock = threading.Lock()
++        self.clock = clock
++        self.names = set()
++        self.peers = {}
++        self.local_signals = 0
++        # message_key -> deque of (fds, deadline, on_expire); key[0] is the sender.
++        self.parked = {}
++        self.count = 0
++        self.closed = False
++        self.timer = None
++        self.want_timer = timer
++
++    def add_name(self, name, send_down=None):
++        with self.lock:
++            self.names.add(name)
++            if send_down is not None:
++                self.peers[name] = Peer(send_down)
++
++    def remove_name(self, name):
++        """A connection went away: its name, and what it parked (its app is
++        gone: nobody to tell)."""
++        dropped = []
++        held = []
++        with self.lock:
++            self.names.discard(name)
++            gone = self.peers.pop(name, None)
++            if gone is not None:
++                for entries in gone.waiting.values():
++                    held.extend(entries)
++            for peer in self.peers.values():
++                peer.received.pop(name, None)
++                held.extend(peer.waiting.pop(name, ()))
++            for key in [key for key in self.parked if key[0] == name]:
++                dropped.extend(self.parked.pop(key))
++            self.count -= sum(len(fds) for fds, _, _ in dropped)
++        for fds, _, _ in dropped:
++            close_fds(fds)
++        for _, _, fds, _ in held:
++            close_fds(fds)
++        if dropped:
++            LOG.info("%s disconnected: closed %d undelivered descriptor message(s)", name, len(dropped))
++
++    def is_local(self, name):
++        with self.lock:
++            return name in self.names
++
++    def expire(self):
++        """Close what was parked too long ago; call each entry's on_expire."""
++        expired = []
++        with self.lock:
++            now = self.clock()
++            for key in list(self.parked):
++                entries = self.parked[key]
++                while entries and entries[0][1] <= now:
++                    expired.append(entries.popleft())
++                if not entries:
++                    del self.parked[key]
++            self.count -= sum(len(fds) for fds, _, _ in expired)
++            # Local signals whose earlier messages the host never delivered:
++            # given now, and the count taken as caught up.
++            late = []
++            for dest, peer in self.peers.items():
++                for sender in list(peer.waiting):
++                    entries = peer.waiting[sender]
++                    while entries and entries[0][3] <= now:
++                        need, data, fds, _ = entries.popleft()
++                        peer.received[sender] = max(peer.received.get(sender, 0), need)
++                        late.append((peer.send_down, data, fds, sender, dest))
++                    if not entries:
++                        del peer.waiting[sender]
++        for send, data, fds, sender, dest in late:
++            LOG.info("signal from %s to %s delivered after waiting %ss for earlier messages",
++                     sender, dest, SIGNAL_WAIT_SECONDS)
++            self._send(send, data, fds)
++        for fds, _, on_expire in expired:
++            close_fds(fds)
++            if on_expire is not None:
++                try:
++                    on_expire()
++                except Exception as exc:  # the app's connection may be gone
++                    LOG.debug("expiry notification failed: %s", exc)
++
++    def _run_timer(self):
++        while not self.closed:
++            time.sleep(0.25)
++            self.expire()
++
++    def _ensure_timer(self):
++        if self.want_timer and self.timer is None:
++            self.timer = threading.Thread(target=self._run_timer, daemon=True)
++            self.timer.start()
++
++    @staticmethod
++    def _send(send, data, fds):
++        try:
++            send(data, fds)
++        except OSError as exc:
++            LOG.debug("local delivery failed: %s", exc)
++        finally:
++            close_fds(fds)
++
++    def deliver_signal(self, dest, sender, need, data, fds):
++        """Give `dest`'s app a signal from `sender` (its descriptors are taken),
++        once it has been given `need` messages from that sender."""
++        with self.lock:
++            peer = self.peers.get(dest)
++            if peer is None or self.closed:
++                send = None
++            elif peer.received.get(sender, 0) >= need and not peer.waiting.get(sender):
++                send = peer.send_down
++                self.local_signals += 1
++            else:
++                peer.waiting.setdefault(sender, collections.deque()).append(
++                    (need, data, tuple(fds), self.clock() + SIGNAL_WAIT_SECONDS))
++                self.local_signals += 1
++                self._ensure_timer()
++                return
++        if send is None:
++            close_fds(fds)
++        else:
++            self._send(send, data, fds)
++
++    def received(self, dest, sender):
++        """`dest`'s app was just given a message from `sender` that came
++        through the host: local signals held for it may follow."""
++        ready = []
++        with self.lock:
++            peer = self.peers.get(dest)
++            if peer is None:
++                return
++            count = peer.received[sender] = peer.received.get(sender, 0) + 1
++            entries = peer.waiting.get(sender)
++            while entries and entries[0][0] <= count:
++                ready.append(entries.popleft())
++            if entries is not None and not entries:
++                del peer.waiting[sender]
++            send = peer.send_down
++        for _, data, fds, _ in ready:
++            self._send(send, data, fds)
++
++    def park(self, key, fds, on_expire=None):
++        """Take the descriptors for a message_key; False leaves them the caller's."""
++        with self.lock:
++            if self.closed or self.count + len(fds) > MAX_PARKED_FDS:
++                return False
++            self.parked.setdefault(key, collections.deque()).append(
++                (tuple(fds), self.clock() + PARK_SECONDS, on_expire))
++            self.count += len(fds)
++            self._ensure_timer()
++            return True
++
++    def claim(self, key, newest=False):
++        """The descriptors parked first for a message_key (or last: taking
++        back a park), now the caller's, or None."""
++        with self.lock:
++            entries = self.parked.get(key)
++            if not entries:
++                return None
++            fds, _, _ = entries.pop() if newest else entries.popleft()
++            if not entries:
++                del self.parked[key]
++            self.count -= len(fds)
++            return fds
++
++    def close(self):
++        with self.lock:
++            self.closed = True
++            for entries in self.parked.values():
++                for fds, _, _ in entries:
++                    close_fds(fds)
++            self.parked.clear()
++            self.count = 0
++            for peer in self.peers.values():
++                for entries in peer.waiting.values():
++                    for _, _, fds, _ in entries:
++                        close_fds(fds)
++            self.peers.clear()
++
++
++def message_key(frame, sender):
++    """What identifies a message on both sides of the host bus."""
++    header_size = struct.unpack(frame.endian + "I", frame.data[12:16])[0]
++    body = frame.data[16 + ((header_size + 7) & ~7):]
++    return (sender, frame.message_type, frame.endian,
++            *(frame.fields.get(code) for code in (6, 1, 2, 3, 4, 8)),
++            hashlib.sha256(body).digest())
++
++
++def get_name_owner(name, serial):
++    """A GetNameOwner call to the bus, little-endian."""
++    fields = bytearray()
++    for code, signature, value in ((1, "o", "/org/freedesktop/DBus"), (2, "s", BUS),
++                                   (3, "s", "GetNameOwner"), (6, "s", BUS), (8, "g", "s")):
++        fields.extend(b"\0" * ((-len(fields)) % 8))
++        fields.extend(bytes((code, 1, ord(signature), 0)))
++        raw = value.encode()
++        if signature == "g":
++            fields.extend(bytes((len(raw),)) + raw + b"\0")
++        else:
++            fields.extend(struct.pack("<I", len(raw)) + raw + b"\0")
++    raw = name.encode()
++    body = struct.pack("<I", len(raw)) + raw + b"\0"
++    fixed = b"l\x01\x00\x01" + struct.pack("<III", len(body), serial, len(fields))
++    return fixed + fields + b"\0" * ((-len(fields)) % 8) + body
++
++
++def body_string(frame):
++    """The string a reply's body starts with (signature "s..."), or None."""
++    if not frame.fields.get(8, "").startswith("s"):
++        return None
++    header_size = struct.unpack(frame.endian + "I", frame.data[12:16])[0]
++    start = 16 + ((header_size + 7) & ~7)
++    if start + 4 > len(frame.data):
++        return None
++    size = struct.unpack(frame.endian + "I", frame.data[start:start + 4])[0]
++    raw = frame.data[start + 4:start + 4 + size]
++    if len(raw) != size or size > 255:
++        return None
++    try:
++        return raw.decode("ascii")
++    except UnicodeError:
++        return None
++
++
++class LocalConnection:
++    """One app connection's side of it.
++
++    `send_up(data)` writes a whole message towards the host. outbound() is
++    called on the thread reading the app, inbound() on the thread reading the
++    host; outbound() may wait for inbound() to see an answer from the bus.
++    """
++
++    # Serials of the adapter's own GetNameOwner calls on the app's connection:
++    # above an app's own (which count up from 1). An app that uses these
++    # itself only confuses its own replies.
++    FIRST_QUERY_SERIAL = 0xC0000000
++
++    # Serials of the errors the adapter sends the app for calls that weren't
++    # delivered: as above, in the direction of the app.
++    FIRST_ERROR_SERIAL = 0xA0000000
++
++    def __init__(self, local, send_up, send_down=None):
++        self.local = local
++        self.send_up = send_up
++        # send_down(data, fds=()) writes a whole message to the app: the
++        # undelivered-call error, and other connections' local signals.
++        self.send_down = send_down
++        # Messages sent through the host to each local unique name.
++        self.sent = {}
++        self.error_serial = self.FIRST_ERROR_SERIAL
++        self.name = None
++        self.hello_serial = None
++        self.query_serial = self.FIRST_QUERY_SERIAL
++        self.pending_query = None
++        self.answers = queue.Queue()
++
++    def close(self):
++        if self.name is not None:
++            self.local.remove_name(self.name)
++            self.name = None
++
++    def _owner(self, destination):
++        if destination.startswith(":"):
++            return destination
++        if destination == BUS:
++            return None
++        serial = self.query_serial
++        self.query_serial = self.query_serial + 1 if self.query_serial < 0xFFFFFFFF \
++            else self.FIRST_QUERY_SERIAL
++        while not self.answers.empty():
++            self.answers.get_nowait()
++        self.pending_query = serial
++        try:
++            self.send_up(get_name_owner(destination, serial))
++            return self.answers.get(timeout=RESOLVE_SECONDS)
++        except queue.Empty:
++            return None
++        finally:
++            self.pending_query = None
++
++    def outbound(self, frame):
++        """A message from the app. True: it carried descriptors for another app
++        of this guest, they are parked and the message is on its way (its
++        descriptors are no longer the caller's). False: the caller's to handle
++        as before, descriptors included."""
++        if (self.name is None and frame.message_type == 1 and frame.fields.get(3) == "Hello"
++                and frame.fields.get(2) == BUS and frame.fields.get(6) == BUS):
++            self.hello_serial = frame.serial
++        destination = frame.fields.get(6)
++        peer = (self.name is not None and destination is not None and destination.startswith(":")
++                and destination != self.name and self.local.is_local(destination))
++        if peer and frame.message_type == 4 and 7 not in frame.fields:
++            LOG.info("%s: signal %s to %s (%d fds): delivered in the guest",
++                     self.name, frame.fields.get(3, ""), destination, len(frame.fds))
++            self.local.deliver_signal(destination, self.name, self.sent.get(destination, 0),
++                                      with_sender(frame, self.name), frame.fds)
++            return True
++        if not frame.fds:
++            if peer:
++                # On its way through the host, by the caller.
++                self.sent[destination] = self.sent.get(destination, 0) + 1
++            return False
++        if frame.message_type not in (1, 2, 3) or self.name is None or not destination:
++            return False
++        owner = self._owner(destination)
++        what = "%s %s to %s (%d fds)" % (
++            {1: "call", 2: "reply", 3: "error"}[frame.message_type],
++            frame.fields.get(3, ""), destination, len(frame.fds))
++        if owner is None or not self.local.is_local(owner):
++            LOG.info("%s: %s: owner %s is not an app of this guest", self.name, what, owner)
++            return False
++        key = message_key(frame, self.name)
++        on_expire = None
++        if frame.message_type == 1 and not frame.flags & 1 and self.send_down is not None:
++            serial = self.error_serial
++            self.error_serial = serial + 1 if serial < 0xBFFFFFFE else self.FIRST_ERROR_SERIAL
++            name = self.name
++
++            def on_expire():
++                LOG.warning("%s: %s: not delivered within %ss; descriptors closed, error returned",
++                            name, what, PARK_SECONDS)
++                self.send_down(make_error(frame, serial))
++        else:
++            name = self.name
++
++            def on_expire():
++                LOG.warning("%s: %s: not delivered within %ss; descriptors closed",
++                            name, what, PARK_SECONDS)
++        if not self.local.park(key, frame.fds, on_expire):
++            LOG.info("%s: %s: too many descriptors parked", self.name, what)
++            return False
++        LOG.info("%s: %s: owner %s is local; sent without descriptors", self.name, what, owner)
++        if peer:
++            self.sent[destination] = self.sent.get(destination, 0) + 1
++        try:
++            self.send_up(with_unix_fds(frame, 0))
++        except BaseException:
++            close_fds(self.local.claim(key, newest=True) or ())
++            raise
++        return True
++
++    def delivered(self, frame):
++        """The app was just given this message from the host (after inbound())."""
++        sender = frame.fields.get(7)
++        # names unlocked: a membership test.
++        if self.name is not None and sender is not None and sender in self.local.names:
++            self.local.received(self.name, sender)
++
++    def inbound(self, frame):
++        """A message from the host. Returns (deliver, fds): deliver is False
++        for an answer to the adapter's own question; fds are descriptors to
++        deliver with the message (set its count with with_unix_fds), the
++        caller's to close, or None."""
++        reply_to = frame.fields.get(5) if frame.message_type in (2, 3) else None
++        if reply_to is not None and reply_to == self.pending_query:
++            self.answers.put(body_string(frame) if frame.message_type == 2 else None)
++            return False, None
++        if reply_to is not None and reply_to == self.hello_serial and self.name is None:
++            self.hello_serial = None
++            name = body_string(frame) if frame.message_type == 2 else None
++            if name and name.startswith(":"):
++                self.name = name
++                self.local.add_name(name, self.send_down)
++            return True, None
++        # self.local.parked unlocked: an empty check, to hash no body in the
++        # common case. Whatever is parked for this message was parked before
++        # the message went up.
++        if frame.message_type in (1, 2, 3) and not frame.fd_count and self.local.parked:
++            sender = frame.fields.get(7)
++            if sender and sender.startswith(":"):
++                fds = self.local.claim(message_key(frame, sender))
++                if fds:
++                    LOG.info("%s: %s %s from %s: delivered with its %d descriptors", self.name,
++                             {1: "call", 2: "reply", 3: "error"}[frame.message_type],
++                             frame.fields.get(3, ""), sender, len(fds))
++                    return True, fds
++        return True, None
+diff --git a/src/vm_dbus_proxy/protocol.py b/src/vm_dbus_proxy/protocol.py
+index 74ce417..d914da2 100644
+--- a/src/vm_dbus_proxy/protocol.py
++++ b/src/vm_dbus_proxy/protocol.py
+@@ -1,4 +1,6 @@
+-"""Bounded D-Bus framing. Descriptors are counted and closed, never transported."""
++"""Bounded D-Bus framing. Descriptors are counted and closed, never transported:
++a caller that asks to keep them (read_frame's keep_fds) owns them, and they
++stay in this kernel (local_fds.py)."""
+ 
+ import array
+ from dataclasses import dataclass
+@@ -24,10 +26,15 @@ class Frame:
+     serial: int
+     fields: dict
+     fd_count: int = 0
++    # With keep_fds: the message's descriptors, the caller's to close.
++    fds: tuple = ()
++    # Where the UNIX_FDS header field's value is in `data`, or -1.
++    fds_offset: int = -1
+ 
+ 
+-def receive(sock, size):
+-    """Receive no more than size bytes; close every installed SCM_RIGHTS fd."""
++def receive(sock, size, keep=None):
++    """Receive no more than size bytes; close every installed SCM_RIGHTS fd,
++    or append it to `keep` (then the caller's to close, on an error too)."""
+     data, ancillary, flags, _ = sock.recvmsg(
+         size, socket.CMSG_SPACE(MAX_FDS * array.array("i").itemsize),
+         getattr(socket, "MSG_CMSG_CLOEXEC", 0),
+@@ -40,7 +47,10 @@ def receive(sock, size):
+             whole = len(payload) - len(payload) % fds.itemsize
+             fds.frombytes(payload[:whole])
+             for fd in fds:
+-                os.close(fd)
++                if keep is None:
++                    os.close(fd)
++                else:
++                    keep.append(fd)
+                 count += 1
+             invalid |= whole != len(payload)
+         else:
+@@ -50,11 +60,11 @@ def receive(sock, size):
+     return data, count
+ 
+ 
+-def exact(sock, size, allow_eof=False):
++def exact(sock, size, allow_eof=False, keep=None):
+     result = bytearray()
+     fds = 0
+     while len(result) < size:
+-        data, count = receive(sock, min(size - len(result), 65536))
++        data, count = receive(sock, min(size - len(result), 65536), keep)
+         fds += count
+         if fds > MAX_FDS:
+             raise ProtocolError("too many descriptors in message")
+@@ -181,8 +191,54 @@ class HeaderReader:
+         return None
+ 
+ 
+-def read_frame(sock, max_message_bytes=MAX_MESSAGE_BYTES):
+-    fixed, fds = exact(sock, 16, allow_eof=True)
++def read_frame(sock, max_message_bytes=MAX_MESSAGE_BYTES, keep_fds=False):
++    """One message, or None at a clean end. With keep_fds its descriptors are
++    Frame.fds, the caller's to close; otherwise they are closed here."""
++    keep = [] if keep_fds else None
++    try:
++        return _read_frame(sock, max_message_bytes, keep)
++    except BaseException:
++        close_fds(keep or ())
++        raise
++
++
++def close_fds(fds):
++    for fd in fds:
++        try:
++            os.close(fd)
++        except OSError:
++            pass
++
++
++def with_unix_fds(frame, count):
++    """The frame's bytes with its UNIX_FDS header field set to `count`: in
++    place when it has the field, appended to the header when it does not."""
++    data = frame.data
++    number = struct.pack(frame.endian + "I", count)
++    if frame.fds_offset >= 0:
++        return data[:frame.fds_offset] + number + data[frame.fds_offset + 4:]
++    body_size, serial, header_size = struct.unpack(frame.endian + "III", data[4:16])
++    padded = (header_size + 7) & ~7
++    header = data[16:16 + header_size] + b"\0" * (padded - header_size) + b"\x09\x01u\0" + number
++    fixed = data[:4] + struct.pack(frame.endian + "III", body_size, serial, len(header))
++    return fixed + header + data[16 + padded:]
++
++
++def with_sender(frame, name):
++    """The frame's bytes with a SENDER header field `name` appended (a frame
++    from an app has none: the bus adds it)."""
++    data = frame.data
++    body_size, serial, header_size = struct.unpack(frame.endian + "III", data[4:16])
++    padded = (header_size + 7) & ~7
++    raw = name.encode()
++    field = b"\x07\x01s\0" + struct.pack(frame.endian + "I", len(raw)) + raw + b"\0"
++    header = data[16:16 + header_size] + b"\0" * (padded - header_size) + field
++    fixed = data[:4] + struct.pack(frame.endian + "III", body_size, serial, len(header))
++    return fixed + header + b"\0" * ((-len(header)) % 8) + data[16 + padded:]
++
++
++def _read_frame(sock, max_message_bytes, keep):
++    fixed, fds = exact(sock, 16, allow_eof=True, keep=keep)
+     if fixed is None:
+         return None
+     if fixed[0:1] not in (b"l", b"B") or fixed[3] != 1:
+@@ -196,13 +252,14 @@ def read_frame(sock, max_message_bytes=MAX_MESSAGE_BYTES):
+     total = 16 + padded_header + body_size
+     if header_size > MAX_HEADER_BYTES or total > max_message_bytes:
+         raise ProtocolError("D-Bus message exceeds configured limit")
+-    rest, more_fds = exact(sock, padded_header + body_size)
++    rest, more_fds = exact(sock, padded_header + body_size, keep=keep)
+     fds += more_fds
+     if fds > MAX_FDS:
+         raise ProtocolError("too many descriptors in message")
+     data = fixed + rest
+     reader = HeaderReader(data[:16 + header_size], endian)
+     fields = {}
++    fds_offset = -1
+     expected = {1: "o", 2: "s", 3: "s", 4: "s", 5: "u", 6: "s", 7: "s", 8: "g", 9: "u"}
+     while reader.pos < len(reader.data):
+         reader.align(8)
+@@ -214,6 +271,8 @@ def read_frame(sock, max_message_bytes=MAX_MESSAGE_BYTES):
+         if len(types) != 1 or (field in expected and signature != expected[field]):
+             raise ProtocolError("invalid header field type")
+         fields[field] = reader.value(types[0])
++        if field == 9:
++            fds_offset = reader.pos - 4
+     required = {1: (1, 3), 2: (5,), 3: (4, 5), 4: (1, 2, 3)}[message_type]
+     if any(field not in fields for field in required) or fields.get(5) == 0:
+         raise ProtocolError("missing required header or invalid reply serial")
+@@ -221,7 +280,8 @@ def read_frame(sock, max_message_bytes=MAX_MESSAGE_BYTES):
+         raise ProtocolError("nonzero body alignment padding")
+     if fields.get(9, 0) != fds:
+         raise ProtocolError("descriptor count does not match UNIX_FDS header")
+-    return Frame(data, endian, message_type, flags, serial, fields, fds)
++    return Frame(data, endian, message_type, flags, serial, fields, fds,
++                 tuple(keep or ()), fds_offset)
+ 
+ 
+ def make_error(frame, serial=1):
+diff --git a/src/vm_dbus_proxy/proxy.py b/src/vm_dbus_proxy/proxy.py
+index 70512de..7de501f 100644
+--- a/src/vm_dbus_proxy/proxy.py
++++ b/src/vm_dbus_proxy/proxy.py
+@@ -1,6 +1,7 @@
+ """Transparent per-connection proxy; the host remains the bus and policy owner."""
+ 
+ import argparse
++import array
+ import errno
+ import logging
+ import os
+@@ -9,7 +10,9 @@ import socket
+ import threading
+ import time
+ 
+-from .protocol import MAX_MESSAGE_BYTES, ProtocolError, make_error, read_frame, receive
++from .local_fds import LocalConnection, LocalFds
++from .protocol import (MAX_MESSAGE_BYTES, ProtocolError, close_fds, make_error, read_frame,
++                       receive, with_unix_fds)
+ 
+ LOG = logging.getLogger("vm-dbus-proxy")
+ MAX_AUTH_LINE = 16384
+@@ -84,15 +87,41 @@ def authenticate(client, upstream, timeout=10):
+         auth_send(client, response, deadline)
+ 
+ 
+-def bridge(client, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+-    """Run one app connection; names, serials and match rules stay host-owned."""
++def send_with_fds(sock, data, fds):
++    """A whole message, its descriptors with the first bytes."""
++    sent = sock.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
++    if sent < len(data):
++        sock.sendall(data[sent:])
++
++
++def bridge(client, upstream, max_message_bytes=MAX_MESSAGE_BYTES, local=None):
++    """Run one app connection; names, serials and match rules stay host-owned.
++
++    `local` (a LocalFds shared by the adapter's connections) lets descriptors
++    pass between two apps of this guest (local_fds.py); without it every
++    descriptor-bearing message is answered with an error.
++    """
+     client_write = threading.Lock()
+     upstream_write = threading.Lock()
+     stopped = threading.Event()
++    negotiated = False
+     # Synthetic errors never request replies. Their serials are not used to
+     # match pending calls (REPLY_SERIAL is); host frames remain byte-for-byte.
+     next_error_serial = 0x80000000
+ 
++    def send_up(data):
++        with upstream_write:
++            upstream.sendall(data)
++
++    def send_down(data, fds=()):
++        with client_write:
++            if not fds:
++                client.sendall(data)
++            elif negotiated:
++                send_with_fds(client, data, fds)
++
++    link = LocalConnection(local, send_up, send_down) if local is not None else None
++
+     def shutdown():
+         stopped.set()
+         for connection in (client, upstream):
+@@ -109,8 +138,29 @@ def bridge(client, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+                     break
+                 if frame.fd_count:
+                     raise ProtocolError("upstream sent descriptors without negotiation")
++                fds = None
++                if link is not None:
++                    deliver, fds = link.inbound(frame)
++                    if not deliver:
++                        continue
++                if fds:
++                    try:
++                        if negotiated:
++                            with client_write:
++                                send_with_fds(client, with_unix_fds(frame, len(fds)), fds)
++                        elif frame.message_type == 1 and not frame.flags & 1:
++                            # This app cannot take descriptors: answer its
++                            # caller for it. The serial is the app's side's,
++                            # where an app's own count up from 1.
++                            send_up(make_error(frame, 0xBFFFFFFF))
++                    finally:
++                        close_fds(fds)
++                    link.delivered(frame)
++                    continue
+                 with client_write:
+                     client.sendall(frame.data)
++                if link is not None:
++                    link.delivered(frame)
+         except (OSError, ProtocolError) as exc:
+             if not stopped.is_set():
+                 LOG.warning("host connection: %s", exc)
+@@ -127,9 +177,20 @@ def bridge(client, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+         host_thread = threading.Thread(target=forward_host, daemon=True)
+         host_thread.start()
+         while not stopped.is_set():
+-            frame = read_frame(client, max_message_bytes)
++            frame = read_frame(client, max_message_bytes, keep_fds=link is not None)
+             if frame is None:
+                 break
++            if link is not None:
++                try:
++                    if frame.fd_count and not negotiated:
++                        raise ProtocolError("client sent descriptors without negotiation")
++                    parked = link.outbound(frame)
++                except BaseException:
++                    close_fds(frame.fds)
++                    raise
++                if parked:
++                    continue
++                close_fds(frame.fds)
+             if frame.fd_count:
+                 if not negotiated:
+                     raise ProtocolError("client sent descriptors without negotiation")
+@@ -154,6 +215,8 @@ def bridge(client, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+         shutdown()
+         if host_thread is not None:
+             host_thread.join()
++        if link is not None:
++            link.close()
+         client.close()
+         upstream.close()
+ 
+@@ -180,6 +243,7 @@ def serve(listen, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+     os.chmod(listen, 0o600)
+     listener.listen(64)
+     slots = threading.BoundedSemaphore(128)
++    local = LocalFds()
+ 
+     def handle(client):
+         connection = None
+@@ -195,7 +259,7 @@ def serve(listen, upstream, max_message_bytes=MAX_MESSAGE_BYTES):
+                     if time.monotonic() >= deadline:
+                         raise
+                     time.sleep(0.05)
+-            bridge(client, connection, max_message_bytes)
++            bridge(client, connection, max_message_bytes, local)
+         except OSError as exc:
+             LOG.warning("cannot connect to upstream: %s", exc)
+         finally:
+diff --git a/tests/test_integration.py b/tests/test_integration.py
+index d952e26..ecc49fb 100644
+--- a/tests/test_integration.py
++++ b/tests/test_integration.py
+@@ -15,6 +15,7 @@ import unittest
+ from pathlib import Path
+ 
+ from vm_dbus_proxy import protocol
++from vm_dbus_proxy.local_fds import LocalFds
+ from vm_dbus_proxy.proxy import bridge
+ from helpers import message
+ 
+@@ -25,8 +26,11 @@ BUS = {1: ('o', '/org/freedesktop/DBus'), 2: ('s', 'org.freedesktop.DBus'),
+ @unittest.skipUnless(shutil.which('dbus-daemon') and shutil.which('dbus-send'),
+                      'requires dbus-daemon and dbus-send')
+ class PrivateBusTests(unittest.TestCase):
++    def serve_connection(self, front, back, local):
++        bridge(front, back, local=local)
++
+     @contextlib.contextmanager
+-    def private_bus(self):
++    def private_bus(self, connections=1, local=None):
+         """Yield a proxy socket path bridged to a private dbus-daemon."""
+         try:
+             pwd.getpwuid(os.getuid())
+@@ -61,26 +65,36 @@ class PrivateBusTests(unittest.TestCase):
+                 self.assertTrue(address.startswith('unix:'))
+                 with socket.socket(socket.AF_UNIX) as listener:
+                     listener.bind(proxy_path)
+-                    listener.listen(1)
++                    listener.listen(connections)
+                     listener.settimeout(5)
+                     errors = queue.Queue()
+ 
+-                    def run():
++                    def run(front):
+                         try:
+-                            front, _ = listener.accept()
+                             with front, socket.socket(socket.AF_UNIX) as back:
+                                 front.settimeout(5)
+                                 back.settimeout(5)
+                                 back.connect(bus_path)
+-                                bridge(front, back)
++                                self.serve_connection(front, back, local)
++                        except Exception as error:
++                            errors.put(error)
++
++                    def accept():
++                        try:
++                            for _ in range(connections):
++                                front, _ = listener.accept()
++                                thread = threading.Thread(target=run, args=(front,), daemon=True)
++                                threads.append(thread)
++                                thread.start()
+                         except Exception as error:
+                             errors.put(error)
+ 
+-                    thread = threading.Thread(target=run, daemon=True)
+-                    thread.start()
++                    threads = [threading.Thread(target=accept, daemon=True)]
++                    threads[0].start()
+                     yield proxy_path
+-                    thread.join(6)
+-                    self.assertFalse(thread.is_alive())
++                    for thread in list(threads):
++                        thread.join(6)
++                        self.assertFalse(thread.is_alive())
+                     self.assertTrue(errors.empty(), list(errors.queue))
+             finally:
+                 if daemon.poll() is None:
+@@ -136,3 +150,180 @@ class PrivateBusTests(unittest.TestCase):
+ 
+ if __name__ == '__main__':
+     unittest.main()
++
++
++def connect(test, proxy_path):
++    """An app connection through the adapter, descriptors negotiated; its unique name."""
++    app = socket.socket(socket.AF_UNIX)
++    test.addCleanup(app.close)
++    app.settimeout(5)
++    app.connect(proxy_path)
++    app.sendall(b'\0AUTH EXTERNAL %s\r\n' % str(os.getuid()).encode().hex().encode())
++    test.assertTrue(app.recv(4096).startswith(b'OK '))
++    app.sendall(b'NEGOTIATE_UNIX_FD\r\n')
++    test.assertEqual(app.recv(4096), b'AGREE_UNIX_FD\r\n')
++    app.sendall(b'BEGIN\r\n' + message(serial=1, fields={**BUS, 3: ('s', 'Hello')}))
++    frame, _ = read_with_fds(app, lambda f: f.message_type == 2 and f.fields[5] == 1)
++    size = struct.unpack('<I', frame.data[-(len(frame.data) - body_start(frame)):][:4])[0]
++    return app, frame.data[body_start(frame) + 4:body_start(frame) + 4 + size].decode()
++
++
++def body_start(frame):
++    return 16 + ((struct.unpack('<I', frame.data[12:16])[0] + 7) & ~7)
++
++
++def read_with_fds(app, wanted):
++    """The first frame `wanted` accepts, and its descriptors (the caller's)."""
++    while True:
++        frame = protocol.read_frame(app, keep_fds=True)
++        if frame is None:
++            raise EOFError
++        if wanted(frame):
++            return frame, list(frame.fds)
++        protocol.close_fds(frame.fds)
++
++
++def send_fds(app, data, fds):
++    app.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds).tobytes())])
++
++
++def string_body(value):
++    raw = value.encode()
++    return struct.pack('<I', len(raw)) + raw + b'\0'
++
++
++@unittest.skipUnless(shutil.which('dbus-daemon') and shutil.which('dbus-send'),
++                     'requires dbus-daemon and dbus-send')
++class LocalDescriptorTests(PrivateBusTests):
++    """Two apps of one guest, through one adapter and a real bus."""
++
++    test_private_bus_hello_and_method_call = None
++    test_real_descriptor_call_gets_error_and_connection_survives = None
++
++    def exchange(self, destination_of):
++        local = LocalFds()
++        self.addCleanup(local.close)
++        with self.private_bus(connections=2, local=local) as proxy_path:
++            service, service_name = connect(self, proxy_path)
++            caller, caller_name = connect(self, proxy_path)
++            service.sendall(message(serial=2, fields={**BUS, 3: ('s', 'RequestName'), 8: ('g', 'su')},
++                                    body=string_body('org.example.Launcher') + b'\0' * 3
++                                    + struct.pack('<I', 0)))
++            read_with_fds(service, lambda f: f.message_type == 2 and f.fields[5] == 2)
++
++            read_end, write_end = os.pipe()
++            self.addCleanup(os.close, read_end)
++            call = message(serial=7, fields={1: ('o', '/launcher'), 2: ('s', 'org.example.Launcher'),
++                                             3: ('s', 'Launch'), 6: ('s', destination_of(service_name)),
++                                             8: ('g', 'h'), 9: ('u', 1)},
++                           body=struct.pack('<I', 0))
++            send_fds(caller, call, [write_end])
++            os.close(write_end)
++
++            got, fds = read_with_fds(service, lambda f: f.message_type == 1)
++            self.assertEqual(got.fields[3], 'Launch')
++            self.assertEqual(got.fields[7], caller_name)
++            self.assertEqual(got.fields[9], 1)
++            self.assertEqual(len(fds), 1)
++            os.write(fds[0], b'through')
++            os.close(fds[0])
++            self.assertEqual(os.read(read_end, 16), b'through')
++            self.assertEqual(os.read(read_end, 16), b'', 'the adapter kept a copy open')
++
++            # And a reply with a descriptor, to the caller's unique name.
++            back_read, back_write = os.pipe()
++            self.addCleanup(os.close, back_read)
++            reply = message(kind=2, serial=9, fields={5: ('u', got.serial), 6: ('s', caller_name),
++                                                      8: ('g', 'h'), 9: ('u', 1)},
++                            body=struct.pack('<I', 0))
++            send_fds(service, reply, [back_write])
++            os.close(back_write)
++            got, fds = read_with_fds(caller, lambda f: f.message_type in (2, 3) and f.fields[5] == 7)
++            self.assertEqual(got.message_type, 2)
++            self.assertEqual(len(fds), 1)
++            os.write(fds[0], b'back')
++            os.close(fds[0])
++            self.assertEqual(os.read(back_read, 16), b'back')
++            caller.close()
++            service.close()
++        self.assertEqual(local.count, 0)
++
++    def test_signal_to_the_caller_is_delivered_in_the_guest_after_the_reply(self):
++        """The launcher's pattern: a reply through the host, then a signal
++        addressed to the caller's unique name, which the host's policy filter
++        would drop. Many rounds: the signal must never overtake the reply."""
++        local = LocalFds()
++        self.addCleanup(local.close)
++        with self.private_bus(connections=2, local=local) as proxy_path:
++            service, service_name = connect(self, proxy_path)
++            caller, caller_name = connect(self, proxy_path)
++            rounds = 40
++            for n in range(rounds):
++                serial = 10 + n
++                caller.sendall(message(serial=serial, fields={
++                    1: ('o', '/launcher'), 2: ('s', 'org.example.Launcher'),
++                    3: ('s', 'Launch'), 6: ('s', service_name)}))
++                got, _ = read_with_fds(service, lambda f: f.message_type == 1)
++                reply = message(kind=2, serial=100 + 2 * n,
++                                fields={5: ('u', got.serial), 6: ('s', caller_name)})
++                signal = message(kind=4, serial=101 + 2 * n, fields={
++                    1: ('o', '/launcher'), 2: ('s', 'org.example.Launcher'),
++                    3: ('s', 'ProcessExited'), 6: ('s', caller_name),
++                    8: ('g', 'u')}, body=struct.pack('<I', n))
++                # One write: the adapter reads the signal right behind the reply.
++                service.sendall(reply + signal)
++                seen = []
++                while len(seen) < 2:
++                    frame, _ = read_with_fds(caller, lambda f: f.message_type in (2, 3, 4)
++                                             and f.fields.get(3) != 'NameAcquired')
++                    seen.append(frame)
++                self.assertEqual([f.message_type for f in seen], [2, 4], f'round {n}')
++                self.assertEqual(seen[0].fields[5], serial)
++                self.assertEqual(seen[1].fields[3], 'ProcessExited')
++                self.assertEqual(seen[1].fields[7], service_name)
++                self.assertEqual(seen[1].data[-4:], struct.pack('<I', n))
++            self.assertEqual(local.local_signals, rounds)
++            caller.close()
++            service.close()
++
++    def test_call_to_unique_name_and_reply_carry_descriptors(self):
++        self.exchange(lambda unique: unique)
++
++    def test_call_to_well_known_name_carries_descriptors(self):
++        self.exchange(lambda unique: 'org.example.Launcher')
++
++    def test_call_outside_the_guest_still_gets_the_error(self):
++        local = LocalFds()
++        self.addCleanup(local.close)
++        with self.private_bus(local=local) as proxy_path:
++            app, _ = connect(self, proxy_path)
++            read_end, write_end = os.pipe()
++            self.addCleanup(os.close, read_end)
++            # The bus itself, and a name nobody owns: neither is a guest app.
++            for serial, destination in ((2, 'org.freedesktop.DBus'), (3, 'org.example.Nobody')):
++                call = message(serial=serial, fields={**BUS, 3: ('s', 'GetId'), 6: ('s', destination),
++                                                      8: ('g', 'h'), 9: ('u', 1)},
++                               body=struct.pack('<I', 0))
++                send_fds(app, call, [write_end])
++                got, _ = read_with_fds(app, lambda f: f.message_type in (2, 3) and f.fields[5] == serial)
++                self.assertEqual(got.fields[4], 'org.freedesktop.DBus.Error.NotSupported')
++            os.close(write_end)
++            self.assertEqual(os.read(read_end, 1), b'', 'a descriptor stayed open')
++            app.close()
++        self.assertEqual(local.count, 0)
++
++
++class CaptureLocalDescriptorTests(LocalDescriptorTests):
++    """The same, through the capture adapters: guest and host halves and
++    their tunnel, whose host half renumbers serials."""
++
++    def serve_connection(self, front, back, local):
++        from vm_dbus_proxy.capture_proxy import run_connection
++        guest_side, host_side = socket.socketpair()
++        host = threading.Thread(target=run_connection, args=('host', host_side, back, '/unused'),
++                                daemon=True)
++        host.start()
++        run_connection('guest', front, guest_side, '/unused', local)
++        host.join(6)
++        self.assertFalse(host.is_alive())
++
+diff --git a/tests/test_local_fds.py b/tests/test_local_fds.py
+new file mode 100644
+index 0000000..c64f8c8
+--- /dev/null
++++ b/tests/test_local_fds.py
+@@ -0,0 +1,281 @@
++import os
++import struct
++import unittest
++
++from vm_dbus_proxy import local_fds, protocol
++from vm_dbus_proxy.capture_proxy import frame
++from helpers import message
++
++
++def is_open(fd):
++    try:
++        os.fstat(fd)
++        return True
++    except OSError:
++        return False
++
++
++class LocalFdsTests(unittest.TestCase):
++    def setUp(self):
++        self.now = 0
++        self.local = local_fds.LocalFds(clock=lambda: self.now, timer=False)
++        self.addCleanup(self.local.close)
++
++    def pipe(self):
++        read_end, write_end = os.pipe()
++        self.addCleanup(os.close, read_end)
++        return write_end
++
++    def test_same_message_twice_is_claimed_in_order(self):
++        first, second = self.pipe(), self.pipe()
++        self.assertTrue(self.local.park('key', [first]))
++        self.assertTrue(self.local.park('key', [second]))
++        self.assertEqual(self.local.claim('key'), (first,))
++        self.assertEqual(self.local.claim('key'), (second,))
++        self.assertIsNone(self.local.claim('key'))
++        self.assertEqual(self.local.count, 0)
++        protocol.close_fds((first, second))
++
++    def test_unclaimed_descriptors_are_closed_when_they_expire(self):
++        fd = self.pipe()
++        self.assertTrue(self.local.park('key', [fd]))
++        told = []
++        other = self.pipe()
++        self.assertTrue(self.local.park('other', [other], lambda: told.append('other')))
++        self.now = local_fds.PARK_SECONDS + 1
++        self.local.expire()
++        self.assertIsNone(self.local.claim('key'))
++        self.assertFalse(is_open(fd))
++        self.assertFalse(is_open(other))
++        self.assertEqual(told, ['other'])
++        self.assertEqual(self.local.count, 0)
++
++    def test_a_disconnected_sender_has_its_descriptors_closed_at_once(self):
++        mine, theirs = self.pipe(), self.pipe()
++        told = []
++        self.local.add_name(':1.5')
++        self.assertTrue(self.local.park((':1.5', 'a'), [mine], lambda: told.append('mine')))
++        self.assertTrue(self.local.park((':1.6', 'a'), [theirs]))
++        self.local.remove_name(':1.5')
++        self.assertFalse(is_open(mine))
++        self.assertTrue(is_open(theirs))
++        self.assertEqual(told, [], 'nobody is left to tell')
++        self.assertEqual(self.local.count, 1)
++
++    def test_park_refuses_beyond_the_limit_and_leaves_the_descriptors(self):
++        fd = self.pipe()
++        self.local.count = local_fds.MAX_PARKED_FDS
++        self.assertFalse(self.local.park('key', [fd]))
++        self.assertTrue(is_open(fd))
++        self.local.count = 0
++        os.close(fd)
++
++    def test_close_closes_everything_parked(self):
++        fd = self.pipe()
++        self.local.park('key', [fd])
++        self.local.close()
++        self.assertFalse(is_open(fd))
++
++
++class UndeliveredTests(unittest.TestCase):
++    """A descriptor call the host never brings back down."""
++
++    def setUp(self):
++        self.now = 0
++        self.local = local_fds.LocalFds(clock=lambda: self.now, timer=False)
++        self.addCleanup(self.local.close)
++        self.up, self.down = [], []
++        self.link = local_fds.LocalConnection(self.local, self.up.append, self.down.append)
++        self.link.name = ':1.5'
++        self.local.add_name(':1.5')
++        self.local.add_name(':1.9')
++
++    def call(self, flags=0):
++        read_end, write_end = os.pipe()
++        self.addCleanup(os.close, read_end)
++        data = message(serial=7, flags=flags, fields={
++            1: ('o', '/launcher'), 3: ('s', 'Launch'), 6: ('s', ':1.9'),
++            8: ('g', 'h'), 9: ('u', 1)}, body=struct.pack('<I', 0))
++        parsed = frame_ignoring_count(data, 1)
++        return read_end, write_end, protocol.Frame(
++            parsed.data, parsed.endian, parsed.message_type, parsed.flags, parsed.serial,
++            parsed.fields, 1, (write_end,), parsed.fds_offset)
++
++    def test_caller_gets_the_error_and_its_pipe_is_released(self):
++        read_end, write_end, call = self.call()
++        self.assertTrue(self.link.outbound(call))
++        self.assertEqual(frame(self.up[0]).fields[9], 0)
++        self.assertEqual(self.down, [])
++        self.now = local_fds.PARK_SECONDS + 1
++        self.local.expire()
++        self.assertFalse(is_open(write_end))
++        self.assertEqual(os.read(read_end, 1), b'', 'the pipe is still held open')
++        error = frame(self.down[0])
++        self.assertEqual(error.message_type, 3)
++        self.assertEqual(error.fields[5], 7)
++        self.assertEqual(error.fields[4], 'org.freedesktop.DBus.Error.NotSupported')
++
++    def test_no_reply_call_is_released_without_an_error(self):
++        read_end, write_end, call = self.call(flags=1)
++        self.assertTrue(self.link.outbound(call))
++        self.now = local_fds.PARK_SECONDS + 1
++        self.local.expire()
++        self.assertFalse(is_open(write_end))
++        self.assertEqual(self.down, [])
++
++    def test_closing_the_connection_releases_what_it_parked(self):
++        read_end, write_end, call = self.call()
++        self.assertTrue(self.link.outbound(call))
++        self.link.close()
++        self.assertFalse(is_open(write_end))
++        self.assertEqual(self.down, [])
++
++    def test_the_timer_thread_expires_on_its_own(self):
++        local = local_fds.LocalFds()
++        self.addCleanup(local.close)
++        told = []
++        read_end, write_end = os.pipe()
++        self.addCleanup(os.close, read_end)
++        original = local_fds.PARK_SECONDS
++        local_fds.PARK_SECONDS = 0.1
++        try:
++            self.assertTrue(local.park(('s', 'k'), [write_end], lambda: told.append(1)))
++        finally:
++            local_fds.PARK_SECONDS = original
++        import time
++        deadline = time.monotonic() + 3
++        while not told and time.monotonic() < deadline:
++            time.sleep(0.05)
++        self.assertEqual(told, [1])
++        self.assertFalse(is_open(write_end))
++
++
++class LocalSignalTests(unittest.TestCase):
++    def setUp(self):
++        self.now = 0
++        self.local = local_fds.LocalFds(clock=lambda: self.now, timer=False)
++        self.addCleanup(self.local.close)
++        self.got = []
++        self.local.add_name(':1.9', lambda data, fds=(): self.got.append((data, tuple(fds))))
++        self.up, self.down = [], []
++        self.link = local_fds.LocalConnection(self.local, self.up.append, self.down.append)
++        self.link.name = ':1.5'
++        self.local.add_name(':1.5', self.down.append)
++
++    def signal(self, destination=':1.9'):
++        return frame(message(kind=4, serial=3, fields={
++            1: ('o', '/a'), 2: ('s', 'i.f'), 3: ('s', 'Exited'), 6: ('s', destination)}))
++
++    def test_delivered_at_once_with_the_sender_stamped(self):
++        self.assertTrue(self.link.outbound(self.signal()))
++        self.assertEqual(self.up, [])
++        (data, fds), = self.got
++        stamped = frame(data)
++        self.assertEqual(stamped.fields[7], ':1.5')
++        self.assertEqual(stamped.fields[3], 'Exited')
++        self.assertEqual(stamped.serial, 3)
++
++    def test_held_until_the_earlier_host_routed_message_arrives(self):
++        reply = frame(message(kind=2, serial=2, fields={5: ('u', 9), 6: ('s', ':1.9')}))
++        self.assertFalse(self.link.outbound(reply))  # the caller sends it up
++        self.assertTrue(self.link.outbound(self.signal()))
++        self.assertEqual(self.got, [])
++        self.local.received(':1.9', ':1.5')
++        self.assertEqual(len(self.got), 1)
++
++    def test_given_anyway_when_the_host_dropped_the_earlier_message(self):
++        reply = frame(message(kind=2, serial=2, fields={5: ('u', 9), 6: ('s', ':1.9')}))
++        self.link.outbound(reply)
++        self.link.outbound(self.signal())
++        self.now = local_fds.SIGNAL_WAIT_SECONDS + 1
++        self.local.expire()
++        self.assertEqual(len(self.got), 1)
++        # Caught up: the next one doesn't wait again.
++        self.link.outbound(self.signal())
++        self.assertEqual(len(self.got), 2)
++
++    def test_a_broadcast_or_a_signal_for_elsewhere_goes_to_the_host(self):
++        broadcast = frame(message(kind=4, serial=3, fields={
++            1: ('o', '/a'), 2: ('s', 'i.f'), 3: ('s', 'Changed')}))
++        self.assertFalse(self.link.outbound(broadcast))
++        self.assertFalse(self.link.outbound(self.signal(':1.77')))
++        self.assertFalse(self.link.outbound(self.signal('org.example.Name')))
++        self.assertEqual(self.got, [])
++
++
++class FrameTests(unittest.TestCase):
++    def test_count_is_set_in_place_and_appended(self):
++        for endian in '<>':
++            with_field = frame(message(endian=endian, fields={
++                1: ('o', '/a'), 3: ('s', 'M'), 9: ('u', 0), 8: ('g', 'h')},
++                body=struct.pack(endian + 'I', 0)))
++            self.assertEqual(with_field.fds_offset % 4, 0)
++            without = frame(message(endian=endian, fields={
++                1: ('o', '/a'), 3: ('s', 'Method'), 8: ('g', 'h')},
++                body=struct.pack(endian + 'I', 0)))
++            self.assertEqual(without.fds_offset, -1)
++            for source in (with_field, without):
++                data = protocol.with_unix_fds(source, 2)
++
++                class Two:
++                    def __init__(self):
++                        self.data = data
++
++                    def recvmsg(self, size, *args):
++                        out, self.data = self.data[:size], self.data[size:]
++                        return out, [], 0, None
++
++                # The parser checks the count against received descriptors.
++                with self.assertRaisesRegex(protocol.ProtocolError, 'descriptor count'):
++                    protocol.read_frame(Two())
++                again = frame(protocol.with_unix_fds(frame_ignoring_count(data), 0))
++                self.assertEqual(again.fields[9], 0)
++                self.assertEqual(again.fields[8], 'h')
++                self.assertEqual(again.data[-4:], source.data[-4:])
++
++    def test_key_survives_the_bus_and_a_new_serial(self):
++        sent = frame(message(serial=7, fields={1: ('o', '/a'), 2: ('s', 'i.f'), 3: ('s', 'M'),
++                                                6: ('s', 'org.example'), 8: ('g', 'h'), 9: ('u', 0)},
++                             body=struct.pack('<I', 0)))
++        back = frame(message(serial=900, fields={1: ('o', '/a'), 2: ('s', 'i.f'), 3: ('s', 'M'),
++                                                  6: ('s', 'org.example'), 7: ('s', ':1.5'),
++                                                  8: ('g', 'h'), 9: ('u', 0)},
++                             body=struct.pack('<I', 0)))
++        other = frame(message(serial=7, fields={1: ('o', '/a'), 2: ('s', 'i.f'), 3: ('s', 'M'),
++                                                 6: ('s', 'org.example'), 8: ('g', 'h'), 9: ('u', 0)},
++                              body=struct.pack('<I', 1)))
++        key = local_fds.message_key(sent, ':1.5')
++        self.assertEqual(key, local_fds.message_key(back, ':1.5'))
++        self.assertNotEqual(key, local_fds.message_key(back, ':1.6'))
++        self.assertNotEqual(key, local_fds.message_key(other, ':1.5'))
++
++
++def frame_ignoring_count(data, count=2):
++    """Parse bytes whose UNIX_FDS count names descriptors that are not there."""
++    class Counted:
++        def __init__(self):
++            self.data = data
++            self.first = True
++
++        def recvmsg(self, size, *args):
++            out, self.data = self.data[:size], self.data[size:]
++            return out, [], 0, None
++
++    original = protocol.exact
++
++    def exact(sock, size, allow_eof=False, keep=None):
++        out, _ = original(sock, size, allow_eof, keep)
++        if sock.first:
++            sock.first = False
++            return out, count
++        return out, 0
++
++    protocol.exact = exact
++    try:
++        return protocol.read_frame(Counted())
++    finally:
++        protocol.exact = original
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.56.0
+

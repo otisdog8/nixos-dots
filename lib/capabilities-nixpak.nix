@@ -88,6 +88,13 @@ lib.mkMerge [
         "/run/sbx-resolv/resolv.conf"
         "/etc/resolv.conf"
       ]
+      # /etc/hosts likewise: nixpak binds the store file behind the symlink,
+      # which a container outlives (a switch that changes it and a collection,
+      # or the store optimiser replacing it with a hard link).
+      [
+        "/run/sbx-resolv/hosts"
+        "/etc/hosts"
+      ]
     ];
   })
 

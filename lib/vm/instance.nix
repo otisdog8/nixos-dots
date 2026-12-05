@@ -281,6 +281,13 @@ let
   # sandbox.vm.hostKeyring: the host keyring (kwallet's Secret Service) too,
   # for this VM's proxy only. The container backends never get it.
   busArgs = dbusArgs ++ lib.optional hostKeyring "--talk=org.freedesktop.secrets" ++ [ "--filter" ];
+  # The proxy build: the usual one, or for a VM with a member that passes
+  # --signal-callers (Steam) the one that has that option.
+  busProxy =
+    if lib.elem "--signal-callers" dbusArgs then
+      pkgs.xdg-dbus-proxy-signal-callers
+    else
+      pkgs.xdg-dbus-proxy-sbx;
   # The sandbox broker (modules/system/sandbox-broker.nix): escapes and grants.
   broker = config.modules.sandbox.broker.enable;
   brokerName = "vm-${name}";
@@ -1063,8 +1070,15 @@ let
       else
         echo "${unit}: no smt vCPU layout for ${toString vcpus} vCPUs on this host; running unpinned" >&2
       fi
-      pre=(${pkgs.util-linux}/bin/chrt --other --sched-runtime 100000 0
-        ${pkgs.util-linux}/bin/coresched new --)
+      pre=(${pkgs.util-linux}/bin/chrt --other --sched-runtime 100000 0)
+      # Core scheduling needs SMT: the kernel answers the prctl with ENODEV
+      # without it (`coresched new` then fails, and the VM with it). SMT off
+      # (BIOS, nosmt) leaves nothing to keep off a sibling thread anyway.
+      if [ "$(${co}/cat /sys/devices/system/cpu/smt/active 2>/dev/null)" = 1 ]; then
+        pre+=(${pkgs.util-linux}/bin/coresched new --)
+      else
+        echo "${unit}: SMT is off on this host; no core-scheduling cookie for the VMM" >&2
+      fi
     ''}
     exec ''${pre[@]+"''${pre[@]}"} ${crosvm} "''${args[@]}" \
       --initrd ${guest.system.build.initialRamdisk}/${guest.system.boot.loader.initrdFile} \
@@ -1434,7 +1448,7 @@ let
       --bind "$rt/bus" "$rt/bus" \
       --ro-bind ${busFlatpakInfo} /.flatpak-info \
       --die-with-parent \
-      -- ${pkgs.xdg-dbus-proxy-sbx}/bin/xdg-dbus-proxy "unix:path=${hostRuntimeDir}/bus" "$rt/bus/bus.sock" \
+      -- ${busProxy}/bin/xdg-dbus-proxy "unix:path=${hostRuntimeDir}/bus" "$rt/bus/bus.sock" \
         ${lib.concatMapStringsSep " " lib.escapeShellArg busArgs}
   '';
   # The user: the portal looks up the flatpak instance named in .flatpak-info

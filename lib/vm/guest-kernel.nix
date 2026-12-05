@@ -239,6 +239,14 @@ let
     # Steam, Wine (the game VMs share this kernel). ia32_emulation=0 on a VM's
     # command line turns it off there (hardening.nix's ia32Emulation TODO).
     IA32_EMULATION = yes;
+    # The time_t-32 syscalls 32-bit code still makes (futex, clock_gettime,
+    # nanosleep...): off under alldefconfig, and without them futex answers
+    # ENOSYS and glibc aborts ("The futex facility returned an unexpected
+    # error code"): Steam's 32-bit binaries, old 32-bit games.
+    COMPAT_32BIT_TIME = yes;
+    # alldefconfig's y: no heap (brk) randomization, for libc5-era binaries.
+    # The host's kernel has it off (found by configCheck below).
+    COMPAT_BRK = no;
     X86_X32_ABI = no;
     MODIFY_LDT_SYSCALL = yes; # Proton, Wine
     X86_16BIT = yes;
@@ -390,9 +398,132 @@ let
     ignoreConfigErrors = false;
     structuredExtraConfig = config;
   };
+
+  # Enabled in the guest and not in the host's kernel, on purpose. Everything
+  # else the guest enables the host must enable too (configCheck).
+  guestOnly = [
+    # Hardening the host's kernel doesn't build (see the header).
+    "KSTACK_ERASE"
+    "GCC_PLUGIN_STACKLEAK"
+    "ZERO_CALL_USED_REGS"
+    "PAGE_TABLE_CHECK"
+    # Choices and build details with no interface of their own: the tick
+    # (the host is NO_HZ_FULL), its accounting and idle governor, the image's
+    # compression, no debug info, no LSM stack beyond landlock and yama, no
+    # firmware built at build time, the media drivers' filter (fewer of
+    # them), and the tests' menu (each test is its own option, all off).
+    "NO_HZ_IDLE"
+    "TICK_CPU_ACCOUNTING"
+    "CPU_IDLE_GOV_LADDER"
+    "KERNEL_GZIP"
+    "DEBUG_INFO_NONE"
+    "DEFAULT_SECURITY_DAC"
+    "STANDALONE"
+    "MEDIA_SUPPORT_FILTER"
+    "RUNTIME_TESTING_MENU"
+  ];
+
+  # Hardening the host's kernel has and the guest's doesn't, on purpose.
+  hardeningHostOnly = [
+    # On the command line here (hardening.nix's kernelParams).
+    "RANDOMIZE_KSTACK_OFFSET_DEFAULT"
+    # A sysctl here (hardening.nix), as on the host.
+    "SECURITY_DMESG_RESTRICT"
+    # No /dev/mem at all (DEVMEM = no).
+    "STRICT_DEVMEM"
+    "IO_STRICT_DEVMEM"
+    # Protects a host's VMM from its guests: no KVM here.
+    "MITIGATION_VMSCAPE"
+  ];
+
+  # Option names that are hardening: on in the host's kernel, they must be on
+  # here (or listed above). By name, so a new mitigation is covered when the
+  # host's kernel gains it.
+  hardeningPattern = lib.concatStringsSep "|" [
+    "HARDEN"
+    "FORTIFY"
+    "STACKPROTECTOR"
+    "RANDOMIZE"
+    "RANDSTRUCT"
+    "RANDOM_KMALLOC"
+    "STRICT_"
+    "INIT_ON_"
+    "INIT_STACK"
+    "SLAB_FREELIST"
+    "SLAB_BUCKETS"
+    "SHUFFLE_PAGE"
+    "^CONFIG_MITIGATION_"
+    "^CONFIG_CPU_MITIGATIONS$"
+    "^CONFIG_CFI"
+    "X86_KERNEL_IBT"
+    "SHADOW_STACK"
+    "VMAP_STACK"
+    "DEBUG_(LIST|WX|SG|NOTIFIERS|VIRTUAL)$"
+    "BUG_ON_DATA_CORRUPTION"
+    "LIST_HARDENED"
+    "SCHED_STACK_END_CHECK"
+    "SECCOMP"
+    "UBSAN_(BOUNDS|TRAP)"
+    "KFENCE$"
+    "X86_UMIP"
+    "DMESG_RESTRICT"
+    "RESET_ATTACK"
+    "^CONFIG_SLS$"
+    "^CONFIG_SECURITY_(YAMA|LANDLOCK)$"
+  ];
+
+  # The guest's kernel against the host's (`hostKernel`, same series): a build
+  # that fails, naming the options, when
+  #   - the guest enables an option the host's kernel doesn't (more kernel
+  #     reachable in a sandbox than outside it), guestOnly aside; or
+  #   - the host's kernel has a hardening option (hardeningPattern) the guest
+  #     doesn't, hardeningHostOnly aside.
+  # Not checked: values (CONFIG_LSM, the mmap randomization bits), and options
+  # the guest lacks that userspace needs (COMPAT_32BIT_TIME was one).
+  configCheck =
+    hostKernel:
+    pkgs.runCommand "sbx-guest-kernel-config-check"
+      {
+        guest = kernel.configfile;
+        host = hostKernel.configfile;
+        guestOnly = map (o: "CONFIG_${o}") guestOnly;
+        hardeningHostOnly = map (o: "CONFIG_${o}") hardeningHostOnly;
+        inherit hardeningPattern;
+      }
+      ''
+        on() { sed -nE 's/^(CONFIG_[A-Za-z0-9_]+)=[ym]$/\1/p' "$1" | sort -u; }
+        list() { printf '%s\n' $1 | sort -u; }
+        on "$guest" > guest.on
+        on "$host" > host.on
+        # X86_{DISABLED,REQUIRED}_FEATURE_*: derived from the options above them.
+        comm -23 guest.on host.on \
+          | grep -vE '^CONFIG_X86_(DISABLED|REQUIRED)_FEATURE_' \
+          | comm -23 - <(list "$guestOnly") > extra || true
+        comm -13 guest.on host.on \
+          | grep -E "$hardeningPattern" \
+          | comm -23 - <(list "$hardeningHostOnly") > unhardened || true
+        # A listed exception that no longer applies is stale: drop it.
+        comm -12 <(list "$guestOnly") host.on > stale || true
+        comm -12 <(list "$hardeningHostOnly") guest.on >> stale || true
+        bad=0
+        if [ -s extra ]; then
+          echo "enabled in the guest kernel and not in the host's (lib/vm/guest-kernel.nix: turn off, or guestOnly):" >&2
+          sed 's/^/  /' extra >&2; bad=1
+        fi
+        if [ -s unhardened ]; then
+          echo "hardening the host's kernel has and the guest's doesn't (turn on, or hardeningHostOnly):" >&2
+          sed 's/^/  /' unhardened >&2; bad=1
+        fi
+        if [ -s stale ]; then
+          echo "listed as an exception, and no longer one:" >&2
+          sed 's/^/  /' stale >&2; bad=1
+        fi
+        [ "$bad" = 0 ]
+        touch $out
+      '';
 in
 {
-  inherit kernel;
+  inherit kernel configCheck;
   kernelPackages = pkgs.linuxPackagesFor kernel;
 
   # For a guest booting it (sandbox-vm.nix and agent-vm.nix add it to the

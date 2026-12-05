@@ -14,6 +14,13 @@
 # each change so its inode lasts, and capabilities-nixpak.nix binds that over
 # /etc/resolv.conf instead. (A container started before the copy exists keeps
 # nixpak's bind, as before.)
+#
+# /etc/hosts has the same problem with a different cause: nixpak binds the
+# store file behind the symlink, and a running container outlives it (a switch
+# that changes the hosts file followed by a collection, or the store optimiser
+# replacing the file with a hard link). The nested bwrap then fails with
+# "Can't bind mount /.host-etc/hosts on /etc/hosts". Its copy is rewritten in
+# place by the activation script, which runs at boot and on every switch.
 {
   config,
   lib,
@@ -38,6 +45,17 @@ let
 in
 {
   config = lib.mkIf config.services.resolved.enable {
+    system.activationScripts.sbx-hosts = {
+      deps = [ "etc" ];
+      text = ''
+        ${pkgs.coreutils}/bin/mkdir -p -m 0755 /run/sbx-resolv
+        if ! ${pkgs.diffutils}/bin/cmp -s /etc/hosts /run/sbx-resolv/hosts; then
+          ${pkgs.coreutils}/bin/cat /etc/hosts >/run/sbx-resolv/hosts
+          ${pkgs.coreutils}/bin/chmod 0644 /run/sbx-resolv/hosts
+        fi
+      '';
+    };
+
     systemd.services.sbx-resolv = {
       description = "Sandbox resolv.conf (follows resolved's stub)";
       after = [ "systemd-resolved.service" ];

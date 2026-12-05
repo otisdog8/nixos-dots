@@ -914,6 +914,13 @@ def stage_into(cfg, base, key, rt, items, stash_owner, userns, vm):
             finally:
                 os.close(fd)
             try:
+                # Private before anything is mounted in it: the clone of a
+                # shared mount (the user's home is one) is its peer, and the
+                # git guard's mounts below would propagate to the source and
+                # every namespace that has it, the host's included, one more
+                # layer on each launch (and each launch clones the layers
+                # before it: 2^n - 1 mounts on .git after n launches).
+                mount_setattr(tree, propagation=MS_PRIVATE)
                 # The git guard on the user's read-write folders (the items
                 # idmapped as the user's data: not a stash, the document
                 # portal's view or the relay's sockets). One it can't set up

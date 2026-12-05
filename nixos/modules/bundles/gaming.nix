@@ -76,7 +76,7 @@ in
       ++ lib.optional cfg.slipstream.enable "slipstream";
       persistent = false;
       vm = {
-        memory = 32768;
+        memory = 24576;
         vcpus = 12;
         gpuMemoryMiB = 24576;
         gpuMemoryProcessPercent = 90;

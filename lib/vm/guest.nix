@@ -425,6 +425,10 @@ in
       ExecStartPre = "${pkgs.coreutils}/bin/rm -f /run/sbx/bus/bus";
       Restart = "on-failure";
       RestartSec = 1;
+      # Its log (descriptor messages between the guest's apps: parked,
+      # delivered, expired) on the console too, which the host's journal
+      # keeps under the VM's unit: the guest's own journal goes with the VM.
+      StandardError = "journal+console";
     };
   };
 

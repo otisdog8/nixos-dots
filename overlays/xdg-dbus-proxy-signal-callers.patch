@@ -1,0 +1,255 @@
+Add --signal-callers: the client may send a signal addressed to the unique
+name of a connection that has called a method on it.
+
+Without it such a signal needs TALK on its destination, and a unique name
+only has that through a well-known name it owns. A service behind the proxy
+can then answer a caller that owns no name, but not signal it. Steam's
+launcher service (steam-runtime-launcher-service, before steam-runtime-tools
+0.20261110) reports the exit of a process it started with a ProcessExited
+signal addressed to its caller, steam-runtime-launch-client, which owns no
+name and so waits for ever: ValveSoftware/steam-for-linux#13863.
+
+It lets through signals only (no method call, and nothing marked as a reply:
+GHSA-2cgv-pwcq-wvpq stays closed), and only to connections that addressed the
+client first. See the test. Applies on top of
+xdg-dbus-proxy-own-numbered.patch.
+
+diff --git a/dbus-proxy.c b/dbus-proxy.c
+index b7b12ec..52ec087 100644
+--- a/dbus-proxy.c
++++ b/dbus-proxy.c
+@@ -65,6 +65,7 @@ usage (int ecode, FILE *out)
+            "    --talk=NAME                  Set 'talk' policy for NAME\n"
+            "    --own=NAME                   Set 'own' policy for NAME\n"
+            "    --own-numbered=NAME          Allow owning NAME-<digits>[-<digits>...] only\n"
++           "    --signal-callers             Allow unicast signals to connections that called the client\n"
+            "    --call=NAME=RULE             Set RULE for calls on NAME\n"
+            "    --broadcast=NAME=RULE        Set RULE for broadcasts from NAME\n"
+           );
+@@ -345,6 +346,11 @@ start_proxy (GPtrArray *args, guint *args_i)
+           flatpak_proxy_set_filter (proxy, TRUE);
+           *args_i += 1;
+         }
++      else if (g_str_equal (arg, "--signal-callers"))
++        {
++          flatpak_proxy_set_signal_callers (proxy, TRUE);
++          *args_i += 1;
++        }
+       else if (g_str_equal (arg, "--sloppy-names"))
+         {
+           /* This means we're reporting the name changes for all unique names,
+diff --git a/flatpak-proxy.c b/flatpak-proxy.c
+index 436b77b..362f6cd 100644
+--- a/flatpak-proxy.c
++++ b/flatpak-proxy.c
+@@ -398,6 +398,9 @@ struct FlatpakProxyClient
+ 
+   GHashTable *unique_id_policy;
+   GHashTable *unique_id_owned_names;
++
++  /* --signal-callers: the unique names that called a method on the client. */
++  GHashTable *callers;
+ };
+ 
+ typedef struct
+@@ -405,6 +408,8 @@ typedef struct
+   GObjectClass parent_class;
+ } FlatpakProxyClientClass;
+ 
++#define MAX_SIGNAL_CALLERS 65536
++
+ struct FlatpakProxy
+ {
+   GSocketService parent;
+@@ -417,6 +422,7 @@ struct FlatpakProxy
+ 
+   gboolean       filter;
+   gboolean       sloppy_names;
++  gboolean       signal_callers;
+ 
+   GHashTable    *filters;
+   GList         *own_numbered;
+@@ -507,6 +513,7 @@ flatpak_proxy_client_finalize (GObject *object)
+   g_hash_table_destroy (client->get_owner_reply);
+   g_hash_table_destroy (client->unique_id_policy);
+   g_hash_table_destroy (client->unique_id_owned_names);
++  g_hash_table_destroy (client->callers);
+   g_hash_table_destroy (client->expected_replies_from_bus);
+   g_hash_table_destroy (client->expected_replies_from_client);
+ 
+@@ -546,6 +553,7 @@ flatpak_proxy_client_init (FlatpakProxyClient *client)
+   client->get_owner_reply = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+   client->unique_id_policy = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+   client->unique_id_owned_names = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, (GDestroyNotify) string_list_free);
++  client->callers = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+   client->expected_replies_from_client = g_hash_table_new_full (expected_reply_from_client_hash,
+                                                                 expected_reply_from_client_equal,
+                                                                 expected_reply_from_client_free,
+@@ -576,6 +584,21 @@ flatpak_proxy_set_filter (FlatpakProxy *proxy,
+   proxy->filter = filter;
+ }
+ 
++/* --signal-callers: the client may send a signal addressed to the unique
++ * name of a connection that has called a method on it. Without it such a
++ * signal needs TALK on the destination, which a unique name only has through
++ * a well-known name it owns: a service behind the proxy can then answer a
++ * caller that owns none, but not signal it (a launcher telling its caller
++ * that the process it started has exited). It covers signals only (no method
++ * call, and nothing marked as a reply), and only to connections that
++ * addressed the client first. */
++void
++flatpak_proxy_set_signal_callers (FlatpakProxy *proxy,
++                                  gboolean      signal_callers)
++{
++  proxy->signal_callers = signal_callers;
++}
++
+ void
+ flatpak_proxy_set_sloppy_names (FlatpakProxy *proxy,
+                                 gboolean      sloppy_names)
+@@ -2222,6 +2245,15 @@ get_dbus_method_handler (FlatpakProxyClient *client, Header *header)
+       return HANDLE_PASS;
+     }
+ 
++  /* --signal-callers: a signal to a connection that called the client. */
++  if (client->proxy->signal_callers &&
++      header->type == G_DBUS_MESSAGE_TYPE_SIGNAL &&
++      header->reply_serial == 0 &&
++      header->destination != NULL &&
++      header->destination[0] == ':' &&
++      g_hash_table_contains (client->callers, header->destination))
++    return HANDLE_PASS;
++
+   policy = flatpak_proxy_client_get_max_policy_and_matched (client, header->destination, &filters);
+   if (policy < FLATPAK_POLICY_SEE)
+     return HANDLE_HIDE;
+@@ -3089,6 +3121,18 @@ got_buffer_from_bus (FlatpakProxyClient *client, ProxySide *side, Buffer *buffer
+       if (buffer && header->sender && header->sender[0] == ':')
+         flatpak_proxy_client_update_unique_id_policy (client, header->sender, FLATPAK_POLICY_SEE);
+ 
++      /* --signal-callers: remember who called the client. The set is only
++       * bounded: a caller that has gone can't be signalled anyway. */
++      if (buffer && client->proxy->signal_callers &&
++          header->type == G_DBUS_MESSAGE_TYPE_METHOD_CALL &&
++          header->sender && header->sender[0] == ':' &&
++          !g_hash_table_contains (client->callers, header->sender))
++        {
++          if (g_hash_table_size (client->callers) >= MAX_SIGNAL_CALLERS)
++            g_hash_table_remove_all (client->callers);
++          g_hash_table_add (client->callers, g_strdup (header->sender));
++        }
++
+       /* Remember that the sandboxed client is allowed to send a single
+        * reply back to header->sender, marked "in reply to" header->serial. */
+       if (buffer && client_message_generates_reply (header))
+diff --git a/flatpak-proxy.h b/flatpak-proxy.h
+index b3bbee4..8d0abab 100644
+--- a/flatpak-proxy.h
++++ b/flatpak-proxy.h
+@@ -53,6 +53,8 @@ void         flatpak_proxy_add_policy (FlatpakProxy *proxy,
+                                        const char   *name,
+                                        gboolean      name_is_subtree,
+                                        FlatpakPolicy policy);
++void         flatpak_proxy_set_signal_callers (FlatpakProxy *proxy,
++                                               gboolean      signal_callers);
+ void         flatpak_proxy_add_own_numbered (FlatpakProxy *proxy,
+                                              const char   *name);
+ void         flatpak_proxy_add_call_rule (FlatpakProxy *proxy,
+diff --git a/tests/test-proxy.c b/tests/test-proxy.c
+index 22ba310..758ab89 100644
+--- a/tests/test-proxy.c
++++ b/tests/test-proxy.c
+@@ -131,6 +131,7 @@ typedef struct
+   GSubprocess *dbus_daemon;
+   GSubprocess *monitor;
+   GSubprocess *proxy;
++  const char *proxy_extra_arg;
+   gchar *dbus_address;
+   gchar *temp_directory;
+   gchar *proxy_socket;
+@@ -478,6 +479,7 @@ fixture_start_proxy (Fixture *f)
+                                           "--call=" CAN_CALL_SOME_NAME "=" CAN_CALL_SOME_IFACE "." CAN_CALL_SOME_METHOD "@" CAN_CALL_SOME_PATH,
+                                           "--broadcast=" CAN_RECEIVE_ANYTHING_NAME "=*",
+                                           "--broadcast=" CAN_RECEIVE_SOME_NAME "=" CAN_RECEIVE_SOME_IFACE "." CAN_RECEIVE_SOME_SIGNAL "@" CAN_RECEIVE_SOME_PATH,
++                                          f->proxy_extra_arg,
+                                           NULL);
+   g_assert_no_error (error);
+   g_assert_nonnull (f->proxy);
+@@ -1218,6 +1220,69 @@ test_reply (Fixture *f,
+     }
+ }
+ 
++static void
++send_signal_from_proxied (Fixture *f,
++                          const char *destination,
++                          guint32 reply_serial)
++{
++  g_autoptr(GDBusMessage) message = NULL;
++  g_autoptr(GError) error = NULL;
++
++  message = g_dbus_message_new_signal ("/", MALICIOUS_IFACE, MALICIOUS_MEMBER);
++  g_dbus_message_set_destination (message, destination);
++  if (reply_serial != 0)
++    g_dbus_message_set_reply_serial (message, reply_serial);
++  g_dbus_connection_send_message (f->proxied.conn, message,
++                                  G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, &error);
++  g_assert_no_error (error);
++}
++
++/* --signal-callers: a signal to a connection that has called the client
++ * gets through; one to anybody else, one marked as a reply, and a method
++ * call to the caller still don't. */
++static void
++test_signal_callers (Fixture *f,
++                     gconstpointer context G_GNUC_UNUSED)
++{
++  g_autoptr(GDBusMessage) call = NULL;
++  g_autoptr(GError) error = NULL;
++  int caller_unicast_before;
++  int caller_calls_before;
++  int other_unicast_before;
++
++  alarm (30);
++  f->proxy_extra_arg = "--signal-callers";
++  fixture_start_proxy (f);
++
++  other_unicast_before = g_atomic_int_get (&f->cannot_access_conn.n_unicast_signals);
++  caller_unicast_before = g_atomic_int_get (&f->caller_conn.n_unicast_signals);
++
++  /* Nobody has called yet: refused. */
++  send_signal_from_proxied (f, f->caller_conn.unique_name, 0);
++  do_round_trip (&f->caller_conn, &f->proxied);
++  g_assert_cmpint (g_atomic_int_get (&f->caller_conn.n_unicast_signals), ==,
++                   caller_unicast_before);
++
++  /* That round trip was a call from the caller: allowed from now on. */
++  caller_calls_before = g_atomic_int_get (&f->caller_conn.n_method_calls);
++  send_signal_from_proxied (f, f->caller_conn.unique_name, 0);
++  send_signal_from_proxied (f, f->cannot_access_conn.unique_name, 0);
++  send_signal_from_proxied (f, f->caller_conn.unique_name, 12345);
++  call = g_dbus_message_new_method_call (f->caller_conn.unique_name, "/",
++                                         MALICIOUS_IFACE, MALICIOUS_MEMBER);
++  g_dbus_connection_send_message (f->proxied.conn, call,
++                                  G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, &error);
++  g_assert_no_error (error);
++  do_round_trip (&f->caller_conn, &f->proxied);
++
++  g_assert_cmpint (g_atomic_int_get (&f->caller_conn.n_unicast_signals), ==,
++                   caller_unicast_before + 1);
++  g_assert_cmpint (g_atomic_int_get (&f->caller_conn.n_method_calls), ==,
++                   caller_calls_before);
++  g_assert_cmpint (g_atomic_int_get (&f->cannot_access_conn.n_unicast_signals), ==,
++                   other_unicast_before);
++}
++
+ static void
+ teardown (Fixture *f,
+           gconstpointer context G_GNUC_UNUSED)
+@@ -1291,6 +1356,7 @@ main (int argc,
+   g_test_add ("/own-numbered", Fixture, NULL, setup, test_own_numbered, teardown);
+   g_test_add ("/receive", Fixture, NULL, setup, test_receive, teardown);
+   g_test_add ("/reply", Fixture, NULL, setup, test_reply, teardown);
++  g_test_add ("/signal-callers", Fixture, NULL, setup, test_signal_callers, teardown);
+ 
+   return g_test_run ();
+ }

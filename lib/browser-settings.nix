@@ -485,6 +485,17 @@ rec {
               # a symlink into the unwrapped package, whose policies.json has
               # only upstream's System Trust: none of these policies would apply.
               # Replace whatever the wrapper execs (and its -bin twin) with copies.
+              #
+              # And the policies must be in the file beside THAT executable.
+              # nixpkgs' wrapFirefox writes extraPolicies there; the Zen flake
+              # (since its wrap-zen.nix) hands them to its unwrapped package
+              # instead and leaves the wrapper's file as {"policies":{}}, so
+              # Zen ran with no policies at all ("The Enterprise Policies
+              # service is inactive": no forced extensions, signature checks
+              # back on, op-broker's unsigned extension disabled). Where the
+              # file there lacks ours (DisableTelemetry is always one), write it.
+              sbxPolicies = builtins.toJSON { policies = geckoPolicies b; };
+              passAsFile = (old.passAsFile or [ ]) ++ [ "sbxPolicies" ];
               buildCommand = old.buildCommand + ''
                 for w in "$out"/bin/.*-wrapped; do
                   [ -L "$w" ] || continue
@@ -496,6 +507,20 @@ rec {
                       cp "$t" "$e"
                     fi
                   done
+                  dist="$(dirname "$exe")/distribution"
+                  if ! grep -qs DisableTelemetry "$dist/policies.json"; then
+                    mkdir -p "$dist"
+                    rm -f "$dist/policies.json"
+                    # passAsFile gives a path; with structured attributes
+                    # (which ignore it) the value is a shell variable.
+                    if [ -n "''${sbxPoliciesPath:-}" ]; then
+                      cat "$sbxPoliciesPath" > "$dist/policies.json"
+                    else
+                      printf '%s' "$sbxPolicies" > "$dist/policies.json"
+                    fi
+                    chmod 0444 "$dist/policies.json"
+                  fi
+                  grep -q DisableTelemetry "$dist/policies.json"
                 done
               '';
             })

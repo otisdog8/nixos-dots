@@ -291,7 +291,15 @@ in
       type = lib.types.package;
       readOnly = true;
       internal = true;
-      default = import inputs.vm-dbus-proxy { inherit pkgs; };
+      # With descriptors passed between two apps of the same guest (Steam's
+      # launcher client and service): lib/vm/vm-dbus-proxy-guest-local-fds.patch,
+      # until it is in the input (uorux/vm-dbus-proxy); then drop the patch.
+      default =
+        import (pkgs.applyPatches {
+          name = "vm-dbus-proxy-patched";
+          src = inputs.vm-dbus-proxy;
+          patches = [ ../../../lib/vm/vm-dbus-proxy-guest-local-fds.patch ];
+        }) { inherit pkgs; };
       description = "D-Bus and consented screen-capture adapters for sandbox VMs.";
     };
 
@@ -347,6 +355,17 @@ in
       }
     ]
     ++ lib.concatMap (i: i.assertions) (lib.attrValues cfg.groupInstances);
+
+    # The minimal guest kernel enables nothing the host's kernel doesn't and
+    # lacks none of its hardening (guest-kernel.nix's configCheck), on a host
+    # with VM apps, when both are the same series: another series' option
+    # names differ.
+    system.checks = lib.optional (
+      minimalKernel
+      && cfg.members != { }
+      && lib.versions.majorMinor guestKernel.kernel.version
+        == lib.versions.majorMinor config.boot.kernelPackages.kernel.version
+    ) (guestKernel.configCheck config.boot.kernelPackages.kernel);
 
     # The groups' VMs (their members' own VM units aren't generated).
     systemd.services = lib.mkMerge (map (i: i.services) (lib.attrValues cfg.groupInstances));

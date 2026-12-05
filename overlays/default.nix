@@ -66,6 +66,14 @@
         }/bin:$PATH
       '';
     });
+    # xdg-dbus-proxy-signal-callers: the -sbx one plus --signal-callers (the
+    # app may send a signal to the unique name of a connection that called it).
+    # Only a sandbox whose D-Bus arguments have that option runs this build
+    # (Steam: nixos/modules/apps/steam.nix); every other one stays on -sbx.
+    xdg-dbus-proxy-signal-callers = final.xdg-dbus-proxy-sbx.overrideAttrs (old: {
+      pname = "xdg-dbus-proxy-signal-callers";
+      patches = old.patches ++ [ ./xdg-dbus-proxy-signal-callers.patch ];
+    });
     xdg-dbus-proxy-crossuid = final.xdg-dbus-proxy-sbx.overrideAttrs (old: {
       pname = "xdg-dbus-proxy-crossuid";
       patches = old.patches ++ [ ./xdg-dbus-proxy-crossuid.patch ];
